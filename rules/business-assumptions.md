@@ -7,7 +7,7 @@ author: Alden
 # 业务假设与数据验证规则
 
 > 决策优先级见 `~/.zcode/AGENTS.md`「决策优先级」。本文件聚焦「修改前必须验证，禁止假设直接修改」这一维度。
-> 注释标准见 `~/.zcode/rules/annotation.md`，文件路径验证见 `~/.zcode/rules/engineering-core.md`。
+> 注释标准见 `~/.zcode/rules/annotation.md`，文件路径验证见本文件「三、文件路径验证门控」[R-BUS-04]（`engineering-core.md`「文件路径验证」[R-ENG-14] 指向本节）。
 >
 > 触发条件：修改业务代码前，涉及业务规则、数据格式、权限差异的假设时。
 > 动作要求：按各节门控先验证当前事实，再区分“可直接采用的事实”与“须用户决定的目标政策”，最后修改。
