@@ -1,0 +1,4 @@
+interface:
+  display_name: "Personalized Learning Terminal"
+  short_description: "Adaptive terminal-only courses with PF ordering, spaced retrieval, and a student model"
+  default_prompt: "Use $personalized-learning-terminal. Drive intake -> prereqs -> baseline -> pacing -> curriculum -> unit synthesis -> user approval gate -> content generation -> runtime unit loop. Course state lives at ~/thinker/vault/learning/<slug>/. Triggers: 'I want to learn X (deeply)', 'teach me X over multiple sessions', 'design a course for X', 'resume my course', 'list my courses'."
