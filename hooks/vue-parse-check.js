@@ -6,10 +6,12 @@
  * 解析等"等效静态验证"。本脚本在每次 Edit/Write 之后，对触及的前端源文件做语法级
  * 解析，把"改完才发现模板/脚本写错"前移为"编辑后立即反馈、当场修复"。
  *
- * 行为契约：
- * 1. 校验任意项目的 .vue / .js / .mjs 源文件（解析器可用时），不干扰后端与配置编辑。
- * 2. 解析器不可用或脚本自身异常时一律静默放行（exit 0），绝不阻塞正常编辑流程。
- * 3. 发现语法错误时以 exit 2 + stderr 返回，Codex 收到后应立即读取文件修复后再继续。
+ * ZCode 契约（与 Claude Code / Codex 的差异）：
+ * 1. 入参为 snake_case 的 tool_name / tool_input；写工具为 Edit / Write / ApplyPatch，无 MultiEdit；
+ * 2. PostToolUse 只消费 hookSpecificOutput.additionalContext；exit 2 会被判为 blocked，
+ *    因此语法错误改用 additionalContext 注入对话，而不是 stderr + exit 2；
+ * 3. 解析器不可用或脚本自身异常时放行（exit 0），不阻塞正常编辑流程；
+ * 4. 无 node_modules 视为非 Node/Vue 项目，跳过校验并在 stderr 留痕。
  */
 const fs = require('fs');
 const path = require('path');
@@ -27,19 +29,39 @@ function findProjectDir(startFile) {
 
 // stdin 读取：hook 入参为一次 JSON；解析失败视为无有效输入，直接放行
 let raw = '';
-try { raw = fs.readFileSync(0, 'utf8'); } catch (e) { process.exit(0); }
+try { raw = fs.readFileSync(0, 'utf8'); } catch (e) {
+  process.stderr.write('[vue-parse-check] skip=stdin_unreadable reason=hook 输入不可读\n');
+  process.exit(0);
+}
 let payload = null;
-try { payload = JSON.parse(raw); } catch (e) { process.exit(0); }
+try { payload = JSON.parse(raw); } catch (e) {
+  process.stderr.write('[vue-parse-check] skip=invalid_json reason=hook 入参不是合法 JSON\n');
+  process.exit(0);
+}
 
-// Codex apply_patch 使用 tool_input.command；其他编辑类输入可能直接提供 file_path。
+// ZCode 的 Edit/Write 用 file_path/filePath；ApplyPatch 可能把路径放在 operation 等嵌套结构，
+// 也可能以补丁文本传入，两种形态都收集，避免漏检。
 const toolInput = (payload && payload.tool_input) || {};
 let targets = [];
-if (toolInput.file_path) targets.push(toolInput.file_path);
-if (typeof toolInput.command === 'string') {
-  for (const line of toolInput.command.split(/\r?\n/)) {
-    const match = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/);
-    if (match) targets.push(match[1]);
+function collectPaths(value, depth) {
+  if (!value || typeof value !== 'object' || depth > 3) return;
+  for (const key of ['file_path', 'filePath', 'path', 'target_path', 'filename']) {
+    if (typeof value[key] === 'string') targets.push(value[key]);
   }
+  for (const key of ['operation', 'operations', 'files', 'edits']) {
+    const child = value[key];
+    if (Array.isArray(child)) child.forEach((item) => collectPaths(item, depth + 1));
+    else collectPaths(child, depth + 1);
+  }
+}
+collectPaths(toolInput, 0);
+const patchText = typeof toolInput === 'string' ? toolInput
+  : typeof toolInput.patch === 'string' ? toolInput.patch
+  : typeof toolInput.patchText === 'string' ? toolInput.patchText
+  : '';
+for (const line of patchText.split(/\r?\n/)) {
+  const match = line.match(/^\*\*\* (?:Add File|Update File|Delete File|Move to): (.+)$/);
+  if (match) targets.push(match[1]);
 }
 
 targets = targets
@@ -50,9 +72,13 @@ if (!targets.length) process.exit(0);
 
 // 项目根定位：非 Node/Vue 项目（无 node_modules）不校验，直接放行
 const projectDir = findProjectDir(targets[0]);
-if (!projectDir) process.exit(0);
+if (!projectDir) {
+  // 无 node_modules 视为非 Node/Vue 项目，按契约跳过；记录跳过原因便于排查“为什么没校验”
+  process.stderr.write(`[vue-parse-check] skip=no_node_modules file=${targets[0]}\n`);
+  process.exit(0);
+}
 
-const errors = []; // 元素形如 { label, line, column, message }，最终聚合成 stderr 反馈
+const errors = []; // 元素形如 { label, line, column, message }，最终聚合成 additionalContext
 
 // 解析器加载：从被编辑文件所在项目的 node_modules 解析；缺失时返回 null，由调用方降级跳过
 function loadParser(names) {
@@ -83,7 +109,10 @@ function detectVueMajor() {
 function checkScript(code, label, lang) {
   if (!code || !code.trim()) return;
   const babelParser = loadParser(['@babel/parser']);
-  if (!babelParser) return;
+  if (!babelParser) {
+    process.stderr.write(`[vue-parse-check] skip=no_babel_parser segment=${label}\n`);
+    return;
+  }
   const plugins = ['jsx'];
   if (lang === 'ts') plugins.push('typescript');
   try {
@@ -107,7 +136,10 @@ function checkScript(code, label, lang) {
 // Vue 2 SFC 解析：vue-template-compiler 只校验模板语法；script 段交给 babel 检查
 function checkVue2Sfc(source) {
   const compiler = loadParser(['vue-template-compiler']);
-  if (!compiler) return;
+  if (!compiler) {
+    process.stderr.write('[vue-parse-check] skip=no_vue2_compiler\n');
+    return;
+  }
   const sfc = compiler.parseComponent(source);
   if (sfc.template && sfc.template.content) {
     const result = compiler.compile(sfc.template.content);
@@ -128,6 +160,7 @@ function checkVue3Sfc(source, filePath) {
     }));
   } catch (e) {
     // Vue3 编译器缺失：跳过模板检查，script 检查走下方降级分支
+    process.stderr.write('[vue-parse-check] skip=no_vue3_compiler fallback=script_only\n');
   }
   if (sfcParser) {
     const { descriptor, errors: parseErrors } = sfcParser.parse(source, { filename: filePath });
@@ -162,7 +195,10 @@ function checkVue3Sfc(source, filePath) {
 // 主分派：按扩展名与项目 vue 主版本选择解析器；解析流程自身异常不得影响编辑主流程
 for (const filePath of targets) {
   let source = '';
-  try { source = fs.readFileSync(filePath, 'utf8'); } catch (e) { continue; }
+  try { source = fs.readFileSync(filePath, 'utf8'); } catch (e) {
+    process.stderr.write(`[vue-parse-check] skip=file_unreadable file=${filePath}\n`);
+    continue;
+  }
   const errorStart = errors.length;
   try {
     if (filePath.endsWith('.vue')) {
@@ -173,18 +209,24 @@ for (const filePath of targets) {
       checkScript(source, 'script');
     }
   } catch (e) {
+    process.stderr.write(`[vue-parse-check] skip=parse_exception file=${filePath} reason=${e.message}\n`);
     continue;
   }
   for (let i = errorStart; i < errors.length; i++) errors[i].file = filePath;
 }
 
-// 结果反馈：存在语法错误时 exit 2，stderr 会回传给 Codex，触发当场读取修复
+// 结果反馈：语法错误通过 PostToolUse 的 additionalContext 注入对话，由模型立即修复；
+// 不使用 exit 2，避免 ZCode 把一次“语法提示”判为 Hook blocked 并中断工具链。
 if (errors.length > 0) {
   const lines = errors.map((e) => {
     const where = e.line ? ` 第 ${e.line} 行${e.column ? ` 第 ${e.column} 列` : ''}` : '';
     return `  [${path.basename(e.file || '')}${e.label ? ` ${e.label}` : ''}${where}] ${e.message}`;
   });
-  process.stderr.write(`前端源码语法解析未通过：\n${lines.join('\n')}\n`);
-  process.exit(2);
+  process.stdout.write(JSON.stringify({
+    hookSpecificOutput: {
+      hookEventName: 'PostToolUse',
+      additionalContext: `前端源码语法解析未通过：\n${lines.join('\n')}\n请立即读取对应文件修复后继续。`,
+    },
+  }) + '\n');
 }
 process.exit(0);
